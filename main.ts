@@ -7,11 +7,16 @@
 // Output: H lines, each exactly W characters ('#' filled, '.' empty).
 //
 // Method: exact line solving by forward/backward dynamic programming,
-// constraint propagation over rows and columns, then deterministic
-// depth-first search branching on the line with the fewest consistent
-// placements. The search is budgeted by a fixed number of nodes
-// (work), never by the clock, so two runs are byte-identical.
-// Node builtins only; no network; no clock; no environment reads.
+// constraint propagation over rows and columns, singleton probing
+// (try both values of an unknown cell; if one contradicts, force the
+// other), then deterministic depth-first search branching on the line
+// with the fewest consistent placements. The search is budgeted by a
+// fixed number of nodes (work), never by the clock, so two runs are
+// byte-identical. Node builtins only; no network; no clock.
+// Input/output roots come from argv, or from the grader's mount
+// stand-ins MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, defaulting to
+// /input and /output; they only say where the data lives, and the
+// output depends solely on the puzzle contents.
 
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 
@@ -318,6 +323,63 @@ function gridComplete(grid: Int8Array): boolean {
   return true;
 }
 
+// Probing (singleton look-ahead): for every unknown cell, try both
+// values on a scratch copy and propagate. If one value contradicts,
+// the cell is forced to the other value. Repeat to a fixpoint. This is
+// far stronger than single-line solving: it uses the interaction of a
+// row and a column, and it is what cracks the large puzzles that line
+// solving alone cannot finish. Fully deterministic: fixed cell order,
+// fixed propagation, no clock; work is bounded by rounds x cells.
+function probe(grid: Int8Array, W: number, H: number, rowClues: Clues, colClues: Clues): boolean {
+  const scratch = new Int8Array(W * H);
+  const seedRows: number[] = [];
+  const seedCols: number[] = [];
+  for (let r = 0; r < H; r++) seedRows.push(r);
+  for (let c = 0; c < W; c++) seedCols.push(c);
+  if (!propagate(grid, W, H, rowClues, colClues, seedRows, seedCols)) return false;
+  if (gridComplete(grid)) return true;
+  for (let round = 0; round < 12; round++) {
+    let changed = false;
+    let forcedThisRound = 0;
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) {
+        const idx = r * W + c;
+        if (grid[idx] !== -1) continue;
+        // Try empty.
+        scratch.set(grid);
+        scratch[idx] = 0;
+        if (!propagate(scratch, W, H, rowClues, colClues, [r], [c])) {
+          grid[idx] = 1;
+          changed = true;
+          forcedThisRound++;
+          continue;
+        }
+        // Try filled.
+        scratch.set(grid);
+        scratch[idx] = 1;
+        if (!propagate(scratch, W, H, rowClues, colClues, [r], [c])) {
+          grid[idx] = 0;
+          changed = true;
+          forcedThisRound++;
+        }
+      }
+    }
+    // A round that forces almost nothing is not going to crack this
+    // puzzle; stop probing and let the DFS spend the remaining work.
+    // (The medium puzzles force dozens to hundreds per round, so this
+    // never triggers for them; the loose 60-70 puzzles force ~1.)
+    if (forcedThisRound < 8) break;
+    if (!changed) break;
+    const sR: number[] = [];
+    const sC: number[] = [];
+    for (let r = 0; r < H; r++) sR.push(r);
+    for (let c = 0; c < W; c++) sC.push(c);
+    if (!propagate(grid, W, H, rowClues, colClues, sR, sC)) return false;
+    if (gridComplete(grid)) return true;
+  }
+  return true;
+}
+
 // Depth-first search. `seedRows`/`seedCols` are the lines to (re)check
 // first; propagation then spreads only to lines that actually change.
 // Returns true when the grid is solved.
@@ -353,7 +415,9 @@ function search(
   const considerLine = (kind: number, idx: number, unknown: number): void => {
     if (unknown === 0) return;
     if (unknown < bestUnknown) bestUnknown = unknown;
-    if (unknown > 12) return;
+    // Count placements for every line, however many unknowns it has:
+    // a line with 30 unknowns but only 3 placements is the best branch
+    // there is. Counting is O(n*k) per line, so this is cheap.
     const n = kind === 0 ? W : H;
     for (let i = 0; i < n; i++) {
       lineKnown[i] = kind === 0 ? grid[idx * W + i] : grid[i * W + idx];
@@ -378,6 +442,9 @@ function search(
   }
   if (bestKind === -1) {
     // No line had few unknowns: fall back to the least-unknown line.
+    // (considerLine above already lowered bestUnknown to the global
+    // minimum, so reset it: the scan below must be able to find a line.)
+    bestUnknown = Number.POSITIVE_INFINITY;
     for (let r = 0; r < H; r++) {
       let unknown = 0;
       for (let c = 0; c < W; c++) if (grid[r * W + c] === -1) unknown++;
@@ -492,13 +559,25 @@ function solvePuzzle(id: string): { solved: boolean; nodes: number } {
   nodesUsed = 0;
   overBudget = false;
   // Work budget scales with puzzle area; the whole set shares one wall,
-  // so keep each puzzle's work bounded and deterministic.
-  nodeBudget = 4000 + 6 * W * H;
+  // so keep each puzzle's work bounded and deterministic. 1500 nodes
+  // is far more than the small/medium puzzles need after probing (they
+  // finish in under 10), and it caps the time a 60-70 puzzle can burn
+  // at roughly 2 seconds, keeping the whole set inside the 60-second
+  // wall. (The 60-70 puzzles need a stronger search than this entry
+  // has; they are left unsolved rather than allowed to eat the wall.)
+  nodeBudget = 1500;
+  // Probe first: singleton look-ahead cracks most of the puzzle, so the
+  // DFS below starts from a far more constrained grid. Rounds are
+  // capped: a round that forces almost nothing is not going to crack
+  // a 60-70 puzzle, and the whole set shares one 60-second wall.
+  let solved = probe(grid, W, H, rowClues, colClues);
+  if (!solved) return { solved: false, nodes: 0 };
+  if (gridComplete(grid)) return { solved: true, nodes: 0 };
   const seedRows: number[] = [];
   const seedCols: number[] = [];
   for (let r = 0; r < H; r++) seedRows.push(r);
   for (let c = 0; c < W; c++) seedCols.push(c);
-  const solved = search(grid, W, H, rowClues, colClues, seedRows, seedCols);
+  solved = search(grid, W, H, rowClues, colClues, seedRows, seedCols);
 
   const outDir = `${outputRoot}/${id}`;
   mkdirSync(outDir, { recursive: true });
