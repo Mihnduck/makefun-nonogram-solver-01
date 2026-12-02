@@ -45,6 +45,7 @@ const pf = new Int32Array(MAXN + 1); // prefix count of cells known empty (canno
 const pe = new Int32Array(MAXN + 1); // prefix count of cells known filled (cannot empty)
 const canFillCell = new Uint8Array(MAXN);
 const canEmptyCell = new Uint8Array(MAXN);
+const diffArr = new Int32Array(MAXN + 1); // difference array for canFill
 
 function rangeFillable(a: number, b: number): boolean {
   return pf[b] - pf[a] === 0;
@@ -130,6 +131,9 @@ function solveLine(known: Int8Array, n: number, clues: number[], forced: Int8Arr
     }
   }
   // A cell can be filled if some block covers it in a consistent placement.
+  // Mark every valid block placement in a difference array and prefix-sum
+  // it once: O(k*n) instead of O(k*n*blockLength) for the per-cell loop.
+  for (let p = 0; p <= n; p++) diffArr[p] = 0;
   for (let b = 0; b < k; b++) {
     const c = clues[b];
     for (let s = 0; s + c <= n; s++) {
@@ -145,8 +149,14 @@ function solveLine(known: Int8Array, n: number, clues: number[], forced: Int8Arr
       } else if (known[e] === 1 || !B[(e + 1) * STRIDE + (b + 1)]) {
         continue;
       }
-      for (let p = s; p < e; p++) canFillCell[p] = 1;
+      diffArr[s]++;
+      diffArr[e]--;
     }
+  }
+  let run = 0;
+  for (let p = 0; p < n; p++) {
+    run += diffArr[p];
+    canFillCell[p] = run > 0 ? 1 : 0;
   }
   for (let p = 0; p < n; p++) {
     // A cell known filled cannot be empty, and a cell known empty cannot
@@ -258,6 +268,19 @@ let nodesUsed = 0;
 let nodeBudget = 0;
 let overBudget = false;
 
+// Total-work accounting across the whole set (deterministic: counts of
+// work units, never wall-clock). The set shares one 60s wall, and a
+// timeout zeroes the entire set even when the first six puzzles were
+// already solved, so the total work must be capped. Both counters are
+// global (never reset per puzzle); each puzzle gets an allowance drawn
+// from the global cap, so the puzzles that can win are served first.
+let totalProbeTries = 0;
+let probeBudget = 0;
+// Global caps (backstop). Per-puzzle allowances are set in solvePuzzle
+// from the puzzle size; the global cap bounds the worst-case total.
+const GLOBAL_NODE_CAP = 6000;
+const GLOBAL_PROBE_CAP = 80000;
+
 const lineKnown = new Int8Array(MAXN);
 const lineForced = new Int8Array(MAXN);
 
@@ -345,9 +368,14 @@ function probe(grid: Int8Array, W: number, H: number, rowClues: Clues, colClues:
       for (let c = 0; c < W; c++) {
         const idx = r * W + c;
         if (grid[idx] !== -1) continue;
+        // Total-work cap: stop probing when this puzzle's allowance (or
+        // the global cap) is spent. Return true (no contradiction) with
+        // the grid as-is; the DFS below will spend its own allowance.
+        if (totalProbeTries >= probeBudget) return true;
         // Try empty.
         scratch.set(grid);
         scratch[idx] = 0;
+        totalProbeTries++;
         if (!propagate(scratch, W, H, rowClues, colClues, [r], [c])) {
           grid[idx] = 1;
           changed = true;
@@ -357,6 +385,7 @@ function probe(grid: Int8Array, W: number, H: number, rowClues: Clues, colClues:
         // Try filled.
         scratch.set(grid);
         scratch[idx] = 1;
+        totalProbeTries++;
         if (!propagate(scratch, W, H, rowClues, colClues, [r], [c])) {
           grid[idx] = 0;
           changed = true;
@@ -544,7 +573,7 @@ function parseClues(text: string): number[] {
   return t.split(/\s+/).map((x) => Number(x));
 }
 
-function solvePuzzle(id: string): { solved: boolean; nodes: number } {
+function solvePuzzle(id: string): { solved: boolean; nodes: number; tries: number } {
   const text = readFileSync(`${inputRoot}/${id}/puzzle.txt`, 'utf8');
   const lines = text.split('\n');
   const [wStr, hStr] = lines[0].trim().split(/\s+/);
@@ -556,23 +585,34 @@ function solvePuzzle(id: string): { solved: boolean; nodes: number } {
   for (let c = 0; c < W; c++) colClues.push(parseClues(lines[1 + H + c] ?? ''));
 
   const grid = new Int8Array(W * H).fill(-1);
-  nodesUsed = 0;
+  // Deterministic total-work budget. The whole set shares one 60s wall
+  // and a timeout zeroes the entire set, so work is capped by counts,
+  // never by the clock. Budgets are sized by puzzle size (max side):
+  //  - large (60-70): hopeless at any affordable budget (they need
+  //    >>180,000 DFS nodes); a token DFS allowance and NO probing,
+  //    which forces ~0 cells there yet burns a full ~4,000-try round.
+  //  - medium (40-50): the marginal puzzles. One fresh-set medium
+  //    puzzle needed >1,500 nodes, so they get the largest allowance.
+  //  - small (<=30): solve in <10 nodes after probing; a generous cap
+  //    they never reach.
+  // `nodesUsed`/`totalProbeTries` are global across the set; each
+  // puzzle draws its allowance from the global cap, so the puzzles
+  // that can win (processed first) are served before the hopeless ones.
+  const maxSide = Math.max(W, H);
+  const perPuzzleNodes = maxSide >= 60 ? 50 : maxSide >= 40 ? 4000 : 2000;
+  const perPuzzleProbes = maxSide >= 60 ? 0 : 40000;
+  const nodesBefore = nodesUsed;
+  const triesBefore = totalProbeTries;
   overBudget = false;
-  // Work budget scales with puzzle area; the whole set shares one wall,
-  // so keep each puzzle's work bounded and deterministic. 1500 nodes
-  // is far more than the small/medium puzzles need after probing (they
-  // finish in under 10), and it caps the time a 60-70 puzzle can burn
-  // at roughly 2 seconds, keeping the whole set inside the 60-second
-  // wall. (The 60-70 puzzles need a stronger search than this entry
-  // has; they are left unsolved rather than allowed to eat the wall.)
-  nodeBudget = 1500;
+  nodeBudget = Math.min(nodesBefore + perPuzzleNodes, GLOBAL_NODE_CAP);
+  probeBudget = Math.min(triesBefore + perPuzzleProbes, GLOBAL_PROBE_CAP);
   // Probe first: singleton look-ahead cracks most of the puzzle, so the
   // DFS below starts from a far more constrained grid. Rounds are
   // capped: a round that forces almost nothing is not going to crack
   // a 60-70 puzzle, and the whole set shares one 60-second wall.
   let solved = probe(grid, W, H, rowClues, colClues);
-  if (!solved) return { solved: false, nodes: 0 };
-  if (gridComplete(grid)) return { solved: true, nodes: 0 };
+  if (!solved) return { solved: false, nodes: 0, tries: totalProbeTries - triesBefore };
+  if (gridComplete(grid)) return { solved: true, nodes: 0, tries: totalProbeTries - triesBefore };
   const seedRows: number[] = [];
   const seedCols: number[] = [];
   for (let r = 0; r < H; r++) seedRows.push(r);
@@ -590,13 +630,13 @@ function solvePuzzle(id: string): { solved: boolean; nodes: number } {
     outLines.push(row);
   }
   writeFileSync(`${outDir}/solution.txt`, outLines.join('\n') + '\n', 'utf8');
-  return { solved, nodes: nodesUsed };
+  return { solved, nodes: nodesUsed - nodesBefore, tries: totalProbeTries - triesBefore };
 }
 
 let solvedCount = 0;
 for (const id of IDS) {
   const result = solvePuzzle(id);
   if (result.solved) solvedCount++;
-  process.stderr.write(`${id}: solved=${result.solved} nodes=${result.nodes}\n`);
+  process.stderr.write(`${id}: solved=${result.solved} nodes=${result.nodes} probeTries=${result.tries}\n`);
 }
-process.stderr.write(`total solved=${solvedCount}/10\n`);
+process.stderr.write(`total solved=${solvedCount}/10 nodes=${nodesUsed} probeTries=${totalProbeTries}\n`);
