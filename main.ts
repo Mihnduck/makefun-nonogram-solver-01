@@ -17,8 +17,10 @@ import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 
 const IDS = ['i001', 'i002', 'i003', 'i004', 'i005', 'i006', 'i007', 'i008', 'i009', 'i010'];
 
-const inputRoot = process.argv[2] ?? '/input';
-const outputRoot = process.argv[3] ?? '/output';
+const inputRoot =
+  process.argv[2] ?? process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const outputRoot =
+  process.argv[3] ?? process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // ---------------------------------------------------------------------------
 // Line solver by dynamic programming.
